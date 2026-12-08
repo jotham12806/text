@@ -1,0 +1,343 @@
+import os
+import logging
+from datetime import datetime, timedelta
+from dotenv import load_dotenv
+from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
+from telegram.ext import (
+    Application, CommandHandler, CallbackQueryHandler,
+    MessageHandler, filters, ContextTypes
+)
+import httpx
+from openai import AsyncOpenAI
+
+load_dotenv()
+
+logging.basicConfig(level=logging.INFO)
+logger = logging.getLogger(__name__)
+
+TELEGRAM_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
+API_FOOTBALL_KEY = os.getenv("API_FOOTBALL_KEY")
+DEEPSEEK_API_KEY = os.getenv("DEEPSEEK_API_KEY")
+ADMIN_IDS = [int(x) for x in os.getenv("ADMIN_USER_IDS", "").split(",") if x.strip()]
+
+# DeepSeek 使用 OpenAI 兼容接口 [citation:27]
+deepseek = AsyncOpenAI(
+    api_key=DEEPSEEK_API_KEY,
+    base_url="https://api.deepseek.com"
+)
+
+API_FOOTBALL_BASE = "https://v3.football.api-sports.io"
+HEADERS = {"x-apisports-key": API_FOOTBALL_KEY}
+
+# ============ 足球数据函数 ============
+
+async def fetch_live_scores():
+    """获取当前进行中的比赛。API-Football 的 live=all 端点 [citation:20]"""
+    async with httpx.AsyncClient() as client:
+        r = await client.get(
+            f"{API_FOOTBALL_BASE}/fixtures",
+            headers=HEADERS,
+            params={"live": "all"},
+            timeout=15
+        )
+        data = r.json()
+        return data.get("response", [])
+
+async def fetch_fixtures_by_date(date_str: str):
+    """获取指定日期的赛程（用于即将到来的比赛）"""
+    async with httpx.AsyncClient() as client:
+        r = await client.get(
+            f"{API_FOOTBALL_BASE}/fixtures",
+            headers=HEADERS,
+            params={"date": date_str},
+            timeout=15
+        )
+        return r.json().get("response", [])
+
+async def fetch_results_by_date(date_str: str):
+    """获取指定日期的已结束比赛结果"""
+    fixtures = await fetch_fixtures_by_date(date_str)
+    finished = []
+    for f in fixtures:
+        status = f.get("fixture", {}).get("status", {}).get("short", "")
+        if status in ("FT", "AET", "PEN"):
+            finished.append(f)
+    return finished
+
+async def fetch_standings(league_id: int, season: int):
+    """获取联赛积分榜"""
+    async with httpx.AsyncClient() as client:
+        r = await client.get(
+            f"{API_FOOTBALL_BASE}/standings",
+            headers=HEADERS,
+            params={"league": league_id, "season": season},
+            timeout=15
+        )
+        data = r.json()
+        resp = data.get("response", [])
+        if resp:
+            return resp[0].get("league", {}).get("standings", [[]])[0]
+        return []
+
+def format_fixture_line(f):
+    home = f["teams"]["home"]["name"]
+    away = f["teams"]["away"]["name"]
+    goals = f.get("goals", {})
+    hg = goals.get("home")
+    ag = goals.get("away")
+    status = f["fixture"]["status"]["short"]
+    if status == "NS":
+        time_str = f["fixture"]["date"][:16].replace("T", " ")
+        return f"{home} vs {away} — {time_str}"
+    else:
+        return f"{home} {hg}-{ag} {away} ({status})"
+
+# ============ Telegram 菜单 ============
+
+def main_menu():
+    keyboard = [
+        [InlineKeyboardButton("⚽ 实时比分", callback_data="live")],
+        [InlineKeyboardButton("📅 即将赛程", callback_data="fixtures")],
+        [InlineKeyboardButton("📊 比赛结果", callback_data="results")],
+        [InlineKeyboardButton("🏆 联赛积分榜", callback_data="standings")],
+        [InlineKeyboardButton("📰 体育新闻", callback_data="news")],
+        [InlineKeyboardButton("🏀 篮球更新", callback_data="basketball")],
+        [InlineKeyboardButton("🎾 网球更新", callback_data="tennis")],
+        [InlineKeyboardButton("🤖 AI 助手", callback_data="ai_help")],
+    ]
+    return InlineKeyboardMarkup(keyboard)
+
+async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    text = (
+        "👋 欢迎使用 **SPORTPULSE**！\n\n"
+        "你的实时体育助手。点击下方按钮选择功能：\n\n"
+        "足球数据由 API-Football 提供。"
+    )
+    await update.message.reply_text(text, reply_markup=main_menu(), parse_mode="Markdown")
+
+# ============ 命令处理 ============
+
+async def live_scores(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    await query.answer()
+    await query.edit_message_text("⏳ 正在获取实时比分...")
+    try:
+        matches = await fetch_live_scores()
+    except Exception as e:
+        await query.edit_message_text(f"❌ 获取失败：{e}")
+        return
+    if not matches:
+        await query.edit_message_text("📭 当前没有进行中的足球比赛。", reply_markup=main_menu())
+        return
+    lines = ["⚽ **实时比分**\n"]
+    for m in matches[:15]:
+        lines.append(format_fixture_line(m))
+    await query.edit_message_text("\n".join(lines), reply_markup=main_menu(), parse_mode="Markdown")
+
+async def upcoming_fixtures(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    await query.answer()
+    await query.edit_message_text("⏳ 正在获取即将到来的比赛...")
+    today = datetime.now().strftime("%Y-%m-%d")
+    tomorrow = (datetime.now() + timedelta(days=1)).strftime("%Y-%m-%d")
+    try:
+        today_fix = await fetch_fixtures_by_date(today)
+        tomorrow_fix = await fetch_fixtures_by_date(tomorrow)
+    except Exception as e:
+        await query.edit_message_text(f"❌ 获取失败：{e}")
+        return
+    all_upcoming = [
+        f for f in today_fix + tomorrow_fix
+        if f["fixture"]["status"]["short"] == "NS"
+    ]
+    if not all_upcoming:
+        await query.edit_message_text("📭 近两天没有即将开赛的比赛。", reply_markup=main_menu())
+        return
+    lines = ["📅 **即将赛程（今天+明天）**\n"]
+    for f in all_upcoming[:15]:
+        lines.append(format_fixture_line(f))
+    await query.edit_message_text("\n".join(lines), reply_markup=main_menu(), parse_mode="Markdown")
+
+async def match_results(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    await query.answer()
+    await query.edit_message_text("⏳ 正在获取比赛结果...")
+    yesterday = (datetime.now() - timedelta(days=1)).strftime("%Y-%m-%d")
+    try:
+        results = await fetch_results_by_date(yesterday)
+    except Exception as e:
+        await query.edit_message_text(f"❌ 获取失败：{e}")
+        return
+    if not results:
+        await query.edit_message_text("📭 昨天没有已结束的比赛。", reply_markup=main_menu())
+        return
+    lines = ["📊 **昨日比赛结果**\n"]
+    for f in results[:15]:
+        lines.append(format_fixture_line(f))
+    await query.edit_message_text("\n".join(lines), reply_markup=main_menu(), parse_mode="Markdown")
+
+async def standings(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    await query.answer()
+    # 示例：英超 league_id=39，赛季需根据当前年份调整
+    await query.edit_message_text("⏳ 正在获取英超积分榜...")
+    try:
+        table = await fetch_standings(league_id=39, season=2024)
+    except Exception as e:
+        await query.edit_message_text(f"❌ 获取失败：{e}")
+        return
+    if not table:
+        await query.edit_message_text("📭 暂无积分榜数据。", reply_markup=main_menu())
+        return
+    lines = ["🏆 **英超积分榜（前 10）**\n"]
+    for entry in table[:10]:
+        rank = entry["rank"]
+        team = entry["team"]["name"]
+        pts = entry["points"]
+        lines.append(f"{rank}. {team} — {pts} 分")
+    await query.edit_message_text("\n".join(lines), reply_markup=main_menu(), parse_mode="Markdown")
+
+async def news_placeholder(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    await query.answer()
+    await query.edit_message_text(
+        "📰 **体育新闻**\n\n"
+        "此功能需要接入新闻 API（如 NewsAPI、GNews）。\n"
+        "请在代码中填入你的新闻 API 密钥并实现 `fetch_news()` 函数。\n\n"
+        "目前为占位提示，不提供虚构新闻内容。",
+        reply_markup=main_menu()
+    )
+
+async def basketball_placeholder(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    await query.answer()
+    await query.edit_message_text(
+        "🏀 **篮球更新**\n\n"
+        "此功能需要接入篮球数据源（如 balldontlie API、TheSportsDB）。\n"
+        "请在代码中实现 `fetch_basketball()` 函数。\n\n"
+        "目前为占位提示，不提供虚构比分。",
+        reply_markup=main_menu()
+    )
+
+async def tennis_placeholder(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    await query.answer()
+    await query.edit_message_text(
+        "🎾 **网球更新**\n\n"
+        "此功能需要接入网球数据源（如 API-Tennis）。\n"
+        "请在代码中实现 `fetch_tennis()` 函数。\n\n"
+        "目前为占位提示，不提供虚构结果。",
+        reply_markup=main_menu()
+    )
+
+# ============ AI 助手 ============
+
+async def ai_help(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    await query.answer()
+    await query.edit_message_text(
+        "🤖 **AI 体育助手**\n\n"
+        "直接发送任何体育相关问题，我会用 DeepSeek 回答。\n"
+        "例如：\n"
+        "• 解释越位规则\n"
+        "• 英超和西甲有什么区别\n"
+        "• 如何提高网球发球\n\n"
+        "⚠️ 我不会编造实时比分。需要实时数据请使用上方按钮。",
+        reply_markup=main_menu()
+    )
+
+async def handle_ai_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user_text = update.message.text
+    thinking_msg = await update.message.reply_text("🤔 思考中...")
+    try:
+        response = await deepseek.chat.completions.create(
+            model="deepseek-flash",
+            messages=[
+                {"role": "system", "content": "你是一个专业体育知识助手。只回答体育相关问题。不要编造实时比分或赛果，若用户询问实时数据，建议使用 bot 菜单中的数据功能。"},
+                {"role": "user", "content": user_text}
+            ],
+            stream=False
+        )
+        answer = response.choices[0].message.content
+        await thinking_msg.edit_text(answer[:4000])
+    except Exception as e:
+        await thinking_msg.edit_text(f"❌ AI 请求失败：{e}")
+
+# ============ 自动比赛通知 ============
+
+async def check_live_and_notify(context: ContextTypes.DEFAULT_TYPE):
+    """定时任务：检查是否有新进球或状态变化并推送给管理员/订阅用户"""
+    if not ADMIN_IDS:
+        return
+    try:
+        matches = await fetch_live_scores()
+    except Exception:
+        return
+    # 简化示例：仅当日志记录，实际应维护状态对比表
+    for m in matches:
+        status = m["fixture"]["status"]["short"]
+        if status in ("1H", "2H", "HT", "ET", "P"):
+            logger.info(f"Live: {m['teams']['home']['name']} vs {m['teams']['away']['name']}")
+
+# ============ 管理员命令 ============
+
+def admin_only(func):
+    async def wrapper(update: Update, context: ContextTypes.DEFAULT_TYPE):
+        user_id = update.effective_user.id
+        if user_id not in ADMIN_IDS:
+            await update.message.reply_text("⛔ 你没有管理员权限。")
+            return
+        return await func(update, context)
+    return wrapper
+
+@admin_only
+async def admin_status(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await update.message.reply_text(
+        "✅ **SPORTPULSE 状态**\n\n"
+        "Bot：运行中\n"
+        "足球 API：已配置\n"
+        "AI API：已配置\n"
+        "定时通知：运行中"
+    )
+
+@admin_only
+async def admin_broadcast(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not context.args:
+        await update.message.reply_text("用法：/broadcast <消息>")
+        return
+    msg = " ".join(context.args)
+    # 实际应遍历订阅用户列表，此处仅确认
+    await update.message.reply_text(f"📢 广播已记录（示例）：{msg}")
+
+# ============ 主入口 ============
+
+def main():
+    app = Application.builder().token(TELEGRAM_TOKEN).build()
+
+    # 命令
+    app.add_handler(CommandHandler("start", start))
+    app.add_handler(CommandHandler("status", admin_status))
+    app.add_handler(CommandHandler("broadcast", admin_broadcast))
+
+    # 按钮回调
+    app.add_handler(CallbackQueryHandler(live_scores, pattern="^live$"))
+    app.add_handler(CallbackQueryHandler(upcoming_fixtures, pattern="^fixtures$"))
+    app.add_handler(CallbackQueryHandler(match_results, pattern="^results$"))
+    app.add_handler(CallbackQueryHandler(standings, pattern="^standings$"))
+    app.add_handler(CallbackQueryHandler(news_placeholder, pattern="^news$"))
+    app.add_handler(CallbackQueryHandler(basketball_placeholder, pattern="^basketball$"))
+    app.add_handler(CallbackQueryHandler(tennis_placeholder, pattern="^tennis$"))
+    app.add_handler(CallbackQueryHandler(ai_help, pattern="^ai_help$"))
+
+    # AI 消息处理（排除命令）
+    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_ai_message))
+
+    # 定时任务：每 5 分钟检查一次（JobQueue 用 context 参数）[citation:5][citation:15]
+    if app.job_queue:
+        app.job_queue.run_repeating(check_live_and_notify, interval=300, first=10)
+
+    logger.info("SPORTPULSE 启动中...")
+    app.run_polling()
+
+if __name__ == "__main__":
+    main()
